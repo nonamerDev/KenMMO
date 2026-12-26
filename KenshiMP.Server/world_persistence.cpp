@@ -6,10 +6,15 @@
 #include <cmath>
 #include <spdlog/spdlog.h>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstring>
+#endif
 
 namespace kmp {
 
@@ -73,16 +78,15 @@ bool SaveWorldToFile(const std::string& path,
             return false;
         }
         file << j.dump(2);
-        file.flush();
+        file.close();
         if (!file.good()) {
-            spdlog::error("SaveWorld: Write/flush failed for '{}'", tmpPath);
-            file.close();
+            spdlog::error("SaveWorld: Write/close failed for '{}'", tmpPath);
             std::remove(tmpPath.c_str());
             return false;
         }
-        file.close();
     }
 
+#ifdef _WIN32
     // MoveFileExA with MOVEFILE_REPLACE_EXISTING is atomic on NTFS:
     // it replaces the destination in a single filesystem operation.
     // MOVEFILE_WRITE_THROUGH ensures the move is flushed to disk before returning.
@@ -109,6 +113,17 @@ bool SaveWorldToFile(const std::string& path,
         // Clean up backup on success
         std::remove(backupPath.c_str());
     }
+
+#else
+    // The temporary file is in the same directory. POSIX rename atomically
+    // replaces the old snapshot, leaving it untouched on failure.
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        const int error = errno;
+        spdlog::error("SaveWorld: Cannot replace '{}': {}", path, std::strerror(error));
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+#endif
 
     spdlog::info("SaveWorld: Saved {} entities to '{}'", entities.size(), path);
     return true;

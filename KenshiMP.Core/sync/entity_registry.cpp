@@ -39,7 +39,8 @@ EntityID EntityRegistry::Register(void* gameObject, EntityType type, PlayerID ow
 }
 
 EntityID EntityRegistry::RegisterRemote(EntityID netId, EntityType type,
-                                        PlayerID owner, const Vec3& pos) {
+                                        PlayerID owner, const Vec3& pos,
+                                        uint32_t generation) {
     std::unique_lock lock(m_mutex);
 
     // Check if already registered (duplicate spawn message)
@@ -57,6 +58,7 @@ EntityID EntityRegistry::RegisterRemote(EntityID netId, EntityType type,
     info.gameObject = nullptr; // Will be set when local entity is created
     info.type = type;
     info.ownerPlayerId = owner;
+    info.generation = generation; // S2: carried by the spawn packet (protocol v2)
     info.lastPosition = pos;
     info.isRemote = true;
     info.state = EntityState::Spawning;

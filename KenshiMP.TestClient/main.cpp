@@ -208,10 +208,11 @@ static void HandlePacket(const uint8_t* data, size_t len) {
     }
     case MessageType::S2C_EntitySpawn: {
         // Read fixed part
-        uint32_t entId, ownerId, templateId, compQuat, factionId;
+        uint32_t entId, generation, ownerId, templateId, compQuat, factionId;
         uint8_t type;
         float px, py, pz;
         r.ReadU32(entId);
+        r.ReadU32(generation); // Protocol v2: generation after id
         r.ReadU8(type);
         r.ReadU32(ownerId);
         r.ReadU32(templateId);

@@ -2,7 +2,11 @@
 #include "kmp/constants.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
+#ifdef _WIN32
 #include <shlobj.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 
 namespace kmp {
@@ -19,18 +23,21 @@ static T Clamp(T value, T lo, T hi) {
 // ── ClientConfig ──
 
 std::string ClientConfig::GetDefaultPath() {
+#ifdef _WIN32
     char path[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_APPDATA, nullptr, 0, path))) {
         std::string dir = std::string(path) + "\\KenshiMP";
         CreateDirectoryA(dir.c_str(), nullptr);
         return dir + "\\client.json";
     }
+#endif
     return "client.json";
 }
 
 std::string ClientConfig::GetInstancePath() {
     // PID-specific config path so multiple game instances don't collide.
     // Each Kenshi process gets its own config file for saving state.
+#ifdef _WIN32
     char path[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_APPDATA, nullptr, 0, path))) {
         std::string dir = std::string(path) + "\\KenshiMP";
@@ -39,6 +46,9 @@ std::string ClientConfig::GetInstancePath() {
         return dir + "\\client_" + std::to_string(pid) + ".json";
     }
     return "client.json";
+#else
+    return "client_" + std::to_string(getpid()) + ".json";
+#endif
 }
 
 bool ClientConfig::Load(const std::string& path) {
@@ -100,6 +110,7 @@ bool ServerConfig::Load(const std::string& path) {
     try {
         json j;
         file >> j;
+        if (j.contains("bindAddress")) bindAddress = j["bindAddress"].get<std::string>();
         if (j.contains("serverName")) serverName = j["serverName"].get<std::string>();
         if (j.contains("port"))       port       = j["port"].get<uint16_t>();
         if (j.contains("maxPlayers")) maxPlayers = j["maxPlayers"].get<int>();
@@ -128,6 +139,7 @@ bool ServerConfig::Load(const std::string& path) {
 
 bool ServerConfig::Save(const std::string& path) const {
     json j;
+    j["bindAddress"] = bindAddress;
     j["serverName"] = serverName;
     j["port"]       = port;
     j["maxPlayers"] = maxPlayers;

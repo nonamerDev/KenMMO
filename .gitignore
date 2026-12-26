@@ -19,3 +19,8 @@ lib/Debug/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local agent/dev files (not part of the product)
+AGENTS.md
+BUGS_AND_OTHER.md
+KenshiMP.IntegrationTest/run_linux.py

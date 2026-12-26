@@ -7,6 +7,8 @@
 #include "net/client.h"
 #include "sync/entity_registry.h"
 #include "sync/interpolation.h"
+#include "sync/deferred_spawn_queue.h"
+#include "sync/pending_snapshot_queue.h"
 #include "game/game_types.h"
 #include "game/spawn_manager.h"
 #include "game/player_controller.h"
@@ -166,6 +168,12 @@ public:
 
             // Clear stale spawn queue from previous session
             m_spawnManager.ClearSpawnQueue();
+
+            // S1 fix: drop network-side spawn/snapshot queues too — they are
+            // static and survive disconnects, so stale entries from the previous
+            // session could resurrect ghost entities after reconnect.
+            DeferredSpawnQueue::Clear();
+            PendingSnapshotQueue::Clear();
 
             // Signal HandleSpawnQueue to reset its static timers on next call
             m_needSpawnQueueReset = true;

@@ -1,7 +1,7 @@
 // KenshiMP Integration Test
-// Starts a server, connects two fake clients, and verifies the full protocol pipeline.
+// Windows starts its own server. On Linux, start a separate local test server first.
 // Tests: handshake, entity spawn, position sync, chat relay, disconnect cleanup.
-// Run from the build output directory (or Kenshi dir where KenshiMP.Server.exe lives).
+// Use an isolated test world. The suite modifies persistent server state.
 
 #include <kmp/protocol.h>
 #include <kmp/messages.h>
@@ -17,7 +17,8 @@
 #include <thread>
 #include <vector>
 #include <functional>
-#include <atomic>
+#include <algorithm>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -53,6 +54,7 @@ struct TestClient {
     PlayerID    playerId = 0;
     bool        connected = false;
     bool        handshakeOk = false;
+    bool        keepaliveAck = false;
     EntityID    myEntityId = 0;
 
     // Received data tracking
@@ -61,11 +63,20 @@ struct TestClient {
     std::vector<uint32_t>         entitiesSpawned;   // entity IDs
     std::vector<uint32_t>         entitiesDespawned; // entity IDs
     int                           posUpdatesReceived = 0;
+    std::unordered_map<EntityID, CharacterPosition> positions;
+
+    bool HasPosition(EntityID id, float x, float y, float z) const {
+        auto it = positions.find(id);
+        return it != positions.end() && it->second.posX == x &&
+               it->second.posY == y && it->second.posZ == z;
+    }
+
     std::vector<std::string>      chatMessages;
     std::vector<std::string>      systemMessages;
     int                           timeSyncsReceived = 0;
     MsgHandshakeAck               lastAck{};
     bool                          wasRejected = false;
+    bool                          allPlayersReady = false; // S1: gate broadcast received
 
     // New system tracking
     std::vector<MsgInventoryUpdate>   inventoryUpdates;
@@ -92,15 +103,16 @@ struct TestClient {
         return peer != nullptr;
     }
 
-    void SendReliable(const uint8_t* data, size_t len) {
+    void SendReliable(const uint8_t* data, size_t len, uint8_t channel = KMP_CHANNEL_RELIABLE_ORDERED) {
         ENetPacket* pkt = enet_packet_create(data, len, ENET_PACKET_FLAG_RELIABLE);
-        enet_peer_send(peer, KMP_CHANNEL_RELIABLE_ORDERED, pkt);
+        enet_peer_send(peer, channel, pkt);
         enet_host_flush(host); // Flush immediately so packet is sent even if we poll another host next
     }
 
     void SendUnreliable(const uint8_t* data, size_t len) {
         ENetPacket* pkt = enet_packet_create(data, len, ENET_PACKET_FLAG_UNSEQUENCED);
         enet_peer_send(peer, KMP_CHANNEL_UNRELIABLE_SEQ, pkt);
+        enet_host_flush(host);
     }
 
     void SendHandshake() {
@@ -114,6 +126,13 @@ struct TestClient {
         hs.gameVersionMinor = 0;
         hs.gameVersionPatch = 68;
         w.WriteRaw(&hs, sizeof(hs));
+        SendReliable(w.Data(), w.Size());
+    }
+
+    // S1: mark this client's game as loaded (header only, no payload)
+    void SendReady() {
+        PacketWriter w;
+        w.WriteHeader(MessageType::C2S_PlayerReady);
         SendReliable(w.Data(), w.Size());
     }
 
@@ -273,11 +292,15 @@ struct TestClient {
             }
             break;
         }
+        case MessageType::S2C_AllPlayersReady:
+            allPlayersReady = true;
+            break;
         case MessageType::S2C_EntitySpawn: {
-            uint32_t entId, ownerId, templateId, compQuat, factionId;
+            uint32_t entId, generation, ownerId, templateId, compQuat, factionId;
             uint8_t type;
             float px, py, pz;
             r.ReadU32(entId);
+            r.ReadU32(generation); // Protocol v2: generation after id
             r.ReadU8(type);
             r.ReadU32(ownerId);
             r.ReadU32(templateId);
@@ -296,13 +319,31 @@ struct TestClient {
             break;
         }
         case MessageType::S2C_EntityDespawn: {
-            MsgEntityDespawn ds;
-            if (r.ReadRaw(&ds, sizeof(ds))) {
-                entitiesDespawned.push_back(ds.entityId);
+            // The server writes the ID and reason individually in protocol v1.
+            uint32_t entityId;
+            uint8_t reason;
+            if (r.ReadU32(entityId) && r.ReadU8(reason) && r.Remaining() == 0) {
+                entitiesDespawned.push_back(entityId);
             }
             break;
         }
+        case MessageType::S2C_KeepaliveAck:
+            keepaliveAck = true;
+            break;
         case MessageType::S2C_PositionUpdate: {
+            uint32_t source;
+            uint8_t count;
+            if (!r.ReadU32(source) || !r.ReadU8(count) ||
+                r.Remaining() != count * sizeof(CharacterPosition)) {
+                TestAssert(false, "Valid server position packet length");
+                break;
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                CharacterPosition pos{};
+                if (!r.ReadRaw(&pos, sizeof(pos))) return;
+                EntityID id = pos.entityId;
+                positions[id] = pos;
+            }
             posUpdatesReceived++;
             break;
         }
@@ -463,6 +504,8 @@ struct TestClient {
     void Destroy() {
         if (host) {
             enet_host_destroy(host);
+            connected = false;
+            peer = nullptr;
             host = nullptr;
         }
     }
@@ -515,7 +558,6 @@ static void StopServer() {
         printf("[Server] Stopped\n");
     }
 }
-#endif
 
 // ─────────────────────────────────────────────────
 //  Find Server Executable
@@ -547,6 +589,7 @@ static std::string FindServerExe() {
 
     return "";
 }
+#endif
 
 // ─────────────────────────────────────────────────
 //  Test Suites
@@ -776,6 +819,8 @@ static void Test_PositionSync() {
 
     bool gotPosUpdates = (client2.posUpdatesReceived > c2PosBefore);
     TestAssert(gotPosUpdates, "Client 2 received position updates from Client 1");
+    TestAssert(client2.HasPosition(client1.myEntityId, -51160.f, 1600.f, 2700.f),
+               "Client 2 received Client 1's final coordinates");
     printf("    Position updates received by Client 2: %d (was %d)\n",
            client2.posUpdatesReceived, c2PosBefore);
 
@@ -791,6 +836,8 @@ static void Test_PositionSync() {
 
     bool gotReverse = (client1.posUpdatesReceived > c1PosBefore);
     TestAssert(gotReverse, "Client 1 received position updates from Client 2");
+    TestAssert(client1.HasPosition(client2.myEntityId, -51180.f, 1600.f, 2760.f),
+               "Client 1 received Client 2's final coordinates");
     printf("    Position updates received by Client 1: %d (was %d)\n",
            client1.posUpdatesReceived, c1PosBefore);
 
@@ -1100,6 +1147,94 @@ static bool SetupTwoClients(TestClient& c1, TestClient& c2,
     return true;
 }
 
+static void Test_TruncatedPositionBatch() {
+    printf("\n=== Test: Truncated Position Batch ===\n");
+    TestClient sender, observer;
+    bool ready = SetupTwoClients(sender, observer, "BatchSender", "BatchObserver");
+    TestAssert(ready, "Both clients ready for malformed batch test");
+    if (ready) {
+        const EntityID id = sender.myEntityId;
+        sender.SendPositionUpdate(id, 50.f, 60.f, 70.f);
+        TestAssert(observer.PollUntil([&]() { return observer.HasPosition(id, 50.f, 60.f, 70.f); }),
+                   "Observer received baseline coordinates");
+
+        PacketWriter batch;
+        batch.WriteHeader(MessageType::C2S_PositionUpdate);
+        batch.WriteU8(2);
+        CharacterPosition update{};
+        update.entityId = id;
+        update.posX = 123.f;
+        update.compressedQuat = Quat().Compress();
+        batch.WriteRaw(&update, sizeof(update));
+        batch.WriteRaw(&update, sizeof(update) - 1);
+        // Both messages are permitted on the position channel. Request reliable
+        // delivery so the keepalive cannot overtake the malformed batch.
+        sender.SendReliable(batch.Data(), batch.Size(), KMP_CHANNEL_UNRELIABLE_SEQ);
+        PacketWriter ping;
+        ping.WriteHeader(MessageType::C2S_Keepalive);
+        sender.SendReliable(ping.Data(), ping.Size(), KMP_CHANNEL_UNRELIABLE_SEQ);
+        TestAssert(sender.PollUntil([&]() { return sender.keepaliveAck; }),
+                   "Server processed a message after a truncated batch");
+        observer.Poll(100);
+        observer.positions.erase(id);
+        TestAssert(observer.PollUntil([&]() { return observer.positions.count(id) != 0; }) &&
+                   observer.HasPosition(id, 50.f, 60.f, 70.f),
+                   "Truncated batch did not apply its first record");
+    }
+    CleanupTwoClients(sender, observer);
+}
+
+static void Test_UnexpectedDisconnect() {
+    printf("\n=== Test: Unexpected Disconnect ===\n");
+    TestClient observer, lost;
+    bool ready = SetupTwoClients(observer, lost, "Observer", "LostPeer");
+    TestAssert(ready, "Both clients ready for unexpected disconnect");
+    if (ready) {
+        // Close without a handshake, then trigger a reliable server send to the
+        // missing peer. ENet checks the 15 s timeout on retransmission, which
+        // can take another backoff interval. Do not depend on periodic pings.
+        lost.Destroy();
+        observer.SendChat("Disconnect probe");
+        bool cleaned = observer.PollUntil([&]() {
+            bool left = std::any_of(observer.playersLeft.begin(), observer.playersLeft.end(),
+                [&](const MsgPlayerLeft& msg) { return msg.playerId == lost.playerId; });
+            return left && std::find(observer.entitiesDespawned.begin(),
+                                    observer.entitiesDespawned.end(), lost.myEntityId)
+                                    != observer.entitiesDespawned.end();
+        }, 35000);
+        TestAssert(cleaned && observer.connected,
+                   "Peer timeout removed the lost player and entity while observer stayed connected");
+    }
+    CleanupTwoClients(observer, lost);
+}
+
+// S1 regression: when a peer that never finished loading disconnects, the
+// server must re-evaluate the ready gate so the remaining ready player gets
+// AllPlayersReady (their deferred spawn queue would otherwise stay blocked).
+static void Test_ReadyGateOnDisconnect() {
+    printf("\n=== Test: Ready Gate Re-evaluation on Disconnect ===\n");
+
+    TestClient waiter, loader;
+    bool ready = SetupTwoClients(waiter, loader, "Waiter", "Loader");
+    TestAssert(ready, "Both clients ready for gate test");
+    if (ready) {
+        // waiter finishes loading; loader intentionally stays not-ready
+        waiter.SendReady();
+        waiter.Poll(500);
+        TestAssert(!waiter.allPlayersReady,
+                   "No AllPlayersReady while a connected peer is still loading");
+
+        // loader disconnects before becoming ready
+        loader.Disconnect();
+        loader.Destroy();
+
+        bool gotGate = waiter.PollUntil([&]() { return waiter.allPlayersReady; }, 8000);
+        TestAssert(gotGate,
+                   "AllPlayersReady broadcast after loading peer left (gate re-evaluated)");
+    }
+    CleanupTwoClients(waiter, loader);
+}
+
 static void Test_InventorySync() {
     printf("\n=== Test: Inventory Sync ===\n");
 
@@ -1389,7 +1524,8 @@ static void Test_FullMultiplayerSession() {
         c2.Poll(50);
     }
     c2.Poll(500);
-    bool seesEachOther = (c2.posUpdatesReceived > c2PosBefore);
+    bool seesEachOther = c2.posUpdatesReceived > c2PosBefore &&
+                         c2.HasPosition(c1.myEntityId, -51190.f, 1600.f, 2700.f);
     TestAssert(seesEachOther, "Full session: players can see each other's movement");
 
     // Step 2: Building placement
@@ -1449,6 +1585,7 @@ int main(int argc, char** argv) {
     printf("  KenshiMP Integration Test Suite\n");
     printf("======================================\n\n");
 
+#ifdef _WIN32
     // Find server executable
     std::string serverExe;
     if (argc >= 2) {
@@ -1465,6 +1602,10 @@ int main(int argc, char** argv) {
     }
     printf("[*] Using server: %s\n", serverExe.c_str());
 
+#else
+    printf("[*] Using external server at 127.0.0.1:%u\n", KMP_DEFAULT_PORT);
+#endif
+
     // Init ENet
     if (enet_initialize() != 0) {
         printf("ERROR: Failed to initialize ENet\n");
@@ -1477,12 +1618,13 @@ int main(int argc, char** argv) {
         enet_deinitialize();
         return 1;
     }
-#endif
 
     // Server blocks on UPnP discovery (up to 3 retries × 1s each) + world load
     // before entering its main loop. Total startup can be 5-10+ seconds.
     printf("[*] Waiting for server to start (UPnP discovery may take a few seconds)...\n");
     std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+
+#endif
 
     // Warm-up: keep trying to connect until server is ready
     {
@@ -1507,7 +1649,9 @@ int main(int argc, char** argv) {
         }
         if (!ready) {
             printf("ERROR: Server did not accept connections after ~17s\n");
+#ifdef _WIN32
             StopServer();
+#endif
             enet_deinitialize();
             return 1;
         }
@@ -1562,6 +1706,10 @@ int main(int argc, char** argv) {
 
     Test_FullMultiplayerSession();
 
+    Test_TruncatedPositionBatch();
+    Test_UnexpectedDisconnect();
+    Test_ReadyGateOnDisconnect();
+
     // ── Results ──
     printf("\n======================================\n");
     printf("  Results: %d passed, %d failed\n",
@@ -1580,9 +1728,6 @@ int main(int argc, char** argv) {
     } else {
         printf("\nAll tests PASSED!\n");
     }
-
-    printf("\nPress Enter to exit...\n");
-    getchar();
 
     return g_testsFailed > 0 ? 1 : 0;
 }

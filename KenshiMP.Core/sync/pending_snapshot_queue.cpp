@@ -1,5 +1,7 @@
 #include "pending_snapshot_queue.h"
+#include "authority_validator.h"
 #include "../core.h"
+#include <algorithm>
 #include <spdlog/spdlog.h>
 
 namespace kmp {
@@ -34,9 +36,15 @@ void PendingSnapshotQueue::FlushForEntity(uint32_t entityId) {
 
     spdlog::info("Flushing {} snapshots for entity {}", count, entityId);
 
-    auto& interpolation = Core::Get().GetInterpolation();
+    auto& core = Core::Get();
+    auto& interpolation = core.GetInterpolation();
     for (const auto& snapshot : snapshots) {
         const auto& pos = snapshot.position;
+        // The entity was unknown when queued. Validate it against the spawn now.
+        if (AuthorityValidator::ValidateInboundSnapshot(pos, snapshot.sourcePlayerId,
+                core.GetLocalPlayerId(), core.GetEntityRegistry()) != SnapshotDecision::ApplyRemote) {
+            continue;
+        }
         Vec3 position(pos.posX, pos.posY, pos.posZ);
         Quat rotation = Quat::Decompress(pos.compressedQuat);
         interpolation.AddSnapshot(pos.entityId, snapshot.timestamp, position, rotation,
@@ -44,6 +52,25 @@ void PendingSnapshotQueue::FlushForEntity(uint32_t entityId) {
     }
 
     s_pending.erase(it);
+}
+
+void PendingSnapshotQueue::RemoveForEntity(uint32_t entityId) {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    auto it = s_pending.find(entityId);
+    if (it != s_pending.end()) {
+        spdlog::debug("PendingSnapshotQueue: Removed {} snapshot(s) for entity {} (despawned)",
+                      it->second.size(), entityId);
+        s_pending.erase(it);
+    }
+}
+
+void PendingSnapshotQueue::Clear() {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    size_t entities = s_pending.size();
+    s_pending.clear();
+    if (entities > 0) {
+        spdlog::info("PendingSnapshotQueue: Cleared {} entity entries on disconnect", entities);
+    }
 }
 
 void PendingSnapshotQueue::CleanupOld(float currentTime, float maxAge) {

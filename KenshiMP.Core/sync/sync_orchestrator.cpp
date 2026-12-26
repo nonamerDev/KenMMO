@@ -549,14 +549,9 @@ void SyncOrchestrator::StagePollAndSendPositions() {
         PacketWriter writer;
         writer.WriteHeader(MessageType::C2S_PositionUpdate);
         writer.WriteU8(1);
-        writer.WriteU32(netId);
-        writer.WriteF32(pos.x);
-        writer.WriteF32(pos.y);
-        writer.WriteF32(pos.z);
-        writer.WriteU32(compQuat);
-        writer.WriteU8(animState);
-        writer.WriteU8(moveSpeedU8);
-        writer.WriteU16(flags);
+        const CharacterPosition update{netId, infoCopy->generation, pos.x, pos.y, pos.z,
+                                       compQuat, animState, moveSpeedU8, flags};
+        writer.WriteRaw(&update, sizeof(update));
 
         m_client.SendUnreliable(writer.Data(), writer.Size());
 
@@ -901,6 +896,7 @@ void SyncOrchestrator::BackgroundReadEntities() {
 
         PendingPos pp;
         pp.cp.entityId = netId;
+        pp.cp.generation = infoCopy->generation;
         pp.cp.posX = pos.x;
         pp.cp.posY = pos.y;
         pp.cp.posZ = pos.z;

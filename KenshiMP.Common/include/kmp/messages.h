@@ -56,6 +56,8 @@ struct CharacterPosition {
     uint16_t flags;          // Bit 0: running, Bit 1: sneaking, Bit 2: in combat
 };
 
+static_assert(sizeof(CharacterPosition) == 28, "Protocol v1 position record size changed");
+
 struct MsgC2SPositionUpdate {
     uint8_t characterCount;
     // Followed by characterCount × CharacterPosition

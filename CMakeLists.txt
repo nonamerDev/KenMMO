@@ -12,6 +12,26 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "KenshiMP requires a 64-bit build")
 endif()
 
+# Native dedicated server and its headless test client use distribution packages.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    find_package(spdlog CONFIG REQUIRED)
+    find_package(nlohmann_json CONFIG REQUIRED)
+    find_path(ENET_INCLUDE_DIR enet/enet.h REQUIRED)
+    find_library(ENET_LIBRARY NAMES enet REQUIRED)
+    add_library(enet UNKNOWN IMPORTED)
+    set_target_properties(enet PROPERTIES
+        IMPORTED_LOCATION "${ENET_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${ENET_INCLUDE_DIR}"
+    )
+
+    include(CTest)
+    add_subdirectory(KenshiMP.Common)
+    add_subdirectory(KenshiMP.Server)
+    add_subdirectory(KenshiMP.IntegrationTest)
+    return()
+endif()
+
 # Windows-specific
 add_definitions(-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS)
 

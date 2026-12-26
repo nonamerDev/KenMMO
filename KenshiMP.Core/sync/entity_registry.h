@@ -47,7 +47,8 @@ public:
     EntityID Register(void* gameObject, EntityType type, PlayerID owner = 0);
 
     // Register a remote entity (spawned by network)
-    EntityID RegisterRemote(EntityID netId, EntityType type, PlayerID owner, const Vec3& pos);
+    EntityID RegisterRemote(EntityID netId, EntityType type, PlayerID owner, const Vec3& pos,
+                            uint32_t generation = 0);
 
     // Find game object by network ID
     void* GetGameObject(EntityID netId) const;

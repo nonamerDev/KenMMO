@@ -1,5 +1,5 @@
 #include "deferred_spawn_queue.h"
-#include "../core.h"
+#include <algorithm>
 #include <spdlog/spdlog.h>
 
 namespace kmp {
@@ -40,6 +40,20 @@ void DeferredSpawnQueue::Clear() {
     s_queue.clear();
     if (count > 0) {
         spdlog::info("DeferredSpawnQueue: Cleared {} queued spawns", count);
+    }
+}
+
+void DeferredSpawnQueue::RemoveForEntity(uint32_t entityId) {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    size_t before = s_queue.size();
+    s_queue.erase(std::remove_if(s_queue.begin(), s_queue.end(),
+                                  [entityId](const DeferredSpawn& ds) {
+                                      return ds.entityId == entityId;
+                                  }),
+                  s_queue.end());
+    if (s_queue.size() < before) {
+        spdlog::info("DeferredSpawnQueue: Removed {} queued spawn(s) for entity {} (despawned)",
+                     before - s_queue.size(), entityId);
     }
 }
 

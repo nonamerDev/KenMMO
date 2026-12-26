@@ -42,6 +42,9 @@ add_library(KenshiMP.Core SHARED
     net/packet_handler.cpp
     net/server_query.cpp
     # Sync
+    sync/authority_validator.cpp
+    sync/deferred_spawn_queue.cpp
+    sync/pending_snapshot_queue.cpp
     sync/entity_registry.cpp
     sync/interpolation.cpp
     sync/ownership.cpp

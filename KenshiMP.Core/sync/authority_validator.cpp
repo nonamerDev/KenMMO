@@ -32,15 +32,15 @@ SnapshotDecision AuthorityValidator::ValidateInboundSnapshot(
     }
 
     // 4. Check ownership
-    uint32_t ownerPlayerId = registry.GetOwnerPlayerId(pos.entityId);
+    const PlayerID ownerPlayerId = info.ownerPlayerId;
 
     // 4a. My own entity coming back from server → reconcile prediction
     if (ownerPlayerId == myPlayerId) {
         return SnapshotDecision::ReconcileLocal;
     }
 
-    // 4b. Source doesn't own this entity → authority violation
-    if (ownerPlayerId != sourcePlayerId) {
+    // GameServer::BroadcastPositions uses source 0 for mixed-owner snapshots.
+    if (sourcePlayerId != 0 && ownerPlayerId != sourcePlayerId) {
         spdlog::warn(
             "[AuthorityValidator] Authority violation: entity {} owned by player {} "
             "but update came from player {}",
@@ -50,7 +50,7 @@ SnapshotDecision AuthorityValidator::ValidateInboundSnapshot(
     }
 
     // 4c. Remote or server-owned entity with valid owner → apply
-    if (registry.IsRemote(pos.entityId)) {
+    if (info.isRemote) {
         return SnapshotDecision::ApplyRemote;
     }
 

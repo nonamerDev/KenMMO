@@ -521,13 +521,14 @@ private:
 
     // ── Entity Spawn ──
     static void HandleEntitySpawn(PacketReader& reader) {
-        uint32_t entityId, templateId, factionId;
+        uint32_t entityId, generation, templateId, factionId;
         uint8_t type;
         uint32_t ownerId;
         float px, py, pz;
         uint32_t compQuat;
 
         if (!reader.ReadU32(entityId)) return;
+        if (!reader.ReadU32(generation)) return; // Protocol v2: generation after id
         if (!reader.ReadU8(type)) return;
         if (!reader.ReadU32(ownerId)) return;
         if (!reader.ReadU32(templateId)) return;
@@ -598,7 +599,7 @@ private:
             // FIXED: Queue spawn for later processing when game ready
             DeferredSpawn ds;
             ds.entityId = entityId;
-            ds.generation = 0; // Will be populated once generation tracking is complete
+            ds.generation = generation; // S2: carry the real generation from the packet
             ds.type = type;
             ds.ownerId = ownerId;
             ds.templateId = templateId;
@@ -639,7 +640,7 @@ private:
         }
 
         // Register in entity registry as remote (gameObject=nullptr until spawned)
-        registry.RegisterRemote(entityId, static_cast<EntityType>(type), ownerId, spawnPos);
+        registry.RegisterRemote(entityId, static_cast<EntityType>(type), ownerId, spawnPos, generation);
 
         // Flush any queued position updates that arrived before this spawn message
         PendingSnapshotQueue::FlushForEntity(entityId);
@@ -800,6 +801,12 @@ private:
         reader.ReadU8(reason); // optional
 
         spdlog::info("PacketHandler: Entity despawn id={} reason={}", entityId, reason);
+
+        // S1 fix: drop any pending state for this entity BEFORE the game-loaded
+        // gate below — a despawn can arrive while the game is still loading,
+        // and a queued spawn for a despawned entity would resurrect a ghost.
+        DeferredSpawnQueue::RemoveForEntity(entityId);
+        PendingSnapshotQueue::RemoveForEntity(entityId);
 
         auto& core = Core::Get();
         if (!core.IsGameLoaded()) return;
@@ -1312,15 +1319,16 @@ private:
 
         auto& spawnMgr = core.GetSpawnManager();
 
-        // Fixed fields per entity: u32+u8+u32+u32+f32*3+u32+u32 = 33 bytes (+ variable name)
-        for (uint32_t i = 0; i < entityCount && reader.Remaining() >= 33; i++) {
-            uint32_t entityId, templateId, factionId;
+        // Fixed fields per entity: u32+u32+u8+u32+u32+f32*3+u32+u32 = 37 bytes (+ variable name)
+        for (uint32_t i = 0; i < entityCount && reader.Remaining() >= 37; i++) {
+            uint32_t entityId, generation, templateId, factionId;
             uint8_t type;
             uint32_t ownerId;
             float px, py, pz;
             uint32_t compQuat;
 
             if (!reader.ReadU32(entityId)) break;
+            if (!reader.ReadU32(generation)) break; // Protocol v2: generation after id
             if (!reader.ReadU8(type)) break;
             if (!reader.ReadU32(ownerId)) break;
             if (!reader.ReadU32(templateId)) break;
@@ -1361,7 +1369,7 @@ private:
             }
 
             // Register as remote entity
-            registry.RegisterRemote(entityId, static_cast<EntityType>(type), ownerId, pos);
+            registry.RegisterRemote(entityId, static_cast<EntityType>(type), ownerId, pos, generation);
             core.GetInterpolation().AddSnapshot(entityId, now, pos, rot);
 
             // ALWAYS queue spawn — even if SpawnManager isn't ready yet.
@@ -1882,7 +1890,7 @@ void ProcessDeferredSpawn(const DeferredSpawn& ds) {
     }
 
     // Register in entity registry
-    registry.RegisterRemote(ds.entityId, static_cast<EntityType>(ds.type), ds.ownerId, spawnPos);
+    registry.RegisterRemote(ds.entityId, static_cast<EntityType>(ds.type), ds.ownerId, spawnPos, ds.generation);
 
     // Flush any queued position updates
     PendingSnapshotQueue::FlushForEntity(ds.entityId);

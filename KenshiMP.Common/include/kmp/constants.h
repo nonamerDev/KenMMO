@@ -4,7 +4,9 @@
 namespace kmp {
 
 // Protocol
-constexpr uint32_t KMP_PROTOCOL_VERSION = 1;
+// v2: S2C_EntitySpawn carries the entity generation after entityId (wire format
+// change — old v1 clients are rejected by the handshake version check).
+constexpr uint32_t KMP_PROTOCOL_VERSION = 2;
 constexpr uint16_t KMP_DEFAULT_PORT     = 27800;
 constexpr int      KMP_MAX_PLAYERS      = 16;
 constexpr int      KMP_MAX_NAME_LENGTH  = 31;

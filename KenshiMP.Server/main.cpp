@@ -10,14 +10,89 @@
 #include <chrono>
 #ifdef _WIN32
 #include <Windows.h>
+#else
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
 #endif
 
 static std::atomic<bool> g_running{true};
 
-void SignalHandler(int signal) {
-    spdlog::info("Received signal {}, shutting down...", signal);
-    g_running = false;
+static_assert(std::atomic<bool>::is_always_lock_free, "Signal flag must be lock-free");
+
+void SignalHandler(int) {
+    // Logging and locks are unsafe in a signal handler.
+    g_running.store(false, std::memory_order_relaxed);
 }
+
+static void HandleCommand(kmp::GameServer& server, const std::string& line) {
+    if (line == "stop" || line == "quit" || line == "exit") {
+        g_running = false;
+    } else if (line == "help") {
+        std::cout << "Commands:" << std::endl;
+        std::cout << "  status  - Show server status" << std::endl;
+        std::cout << "  players - List connected players" << std::endl;
+        std::cout << "  kick <id> - Kick a player" << std::endl;
+        std::cout << "  say <msg> - Broadcast system message" << std::endl;
+        std::cout << "  save    - Save world state" << std::endl;
+        std::cout << "  stop    - Shutdown server" << std::endl;
+    } else if (line == "status") {
+        server.PrintStatus();
+    } else if (line == "players") {
+        server.PrintPlayers();
+    } else if (line == "save") {
+        server.SaveWorld();
+    } else if (line.substr(0, 4) == "say ") {
+        server.BroadcastSystemMessage(line.substr(4));
+    } else if (line.substr(0, 5) == "kick ") {
+        try {
+            uint32_t id = std::stoul(line.substr(5));
+            server.KickPlayer(id, "Kicked by admin");
+        } catch (...) {
+            std::cout << "Usage: kick <player_id>" << std::endl;
+        }
+    } else if (!line.empty()) {
+        std::cout << "Unknown command. Type 'help' for commands." << std::endl;
+    }
+}
+
+#ifndef _WIN32
+// Poll in the server loop so partial input cannot block shutdown or race a save.
+struct ConsoleInput {
+    bool open = true;
+    bool discard = false;
+    std::string line;
+
+    void Poll(kmp::GameServer& server) {
+        if (!open) return;
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        if (poll(&input, 1, 0) <= 0) return;
+        if (!(input.revents & (POLLIN | POLLHUP))) {
+            open = false;
+            return;
+        }
+
+        char buffer[1024];
+        const ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        if (count <= 0) {
+            open = false;
+            if (count == 0 && !discard && !line.empty() && g_running) HandleCommand(server, line);
+            return;
+        }
+        for (ssize_t i = 0; i < count && g_running; ++i) {
+            if (buffer[i] == '\n') {
+                if (!discard) HandleCommand(server, line);
+                discard = false;
+                line.clear();
+            } else if (buffer[i] != '\r' && !discard) {
+                if (line.size() < 4096) line.push_back(buffer[i]);
+                else discard = true;
+            }
+        }
+    }
+};
+#endif
 
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
@@ -48,9 +123,14 @@ int main(int argc, char* argv[]) {
     if (config.Load(configPath)) {
         spdlog::info("Loaded config from: {}", configPath);
     } else {
+#ifdef _WIN32
         spdlog::info("No config found at '{}', using defaults", configPath);
         config.Save(configPath);
         spdlog::info("Default config saved to: {}", configPath);
+#else
+        spdlog::error("Cannot load server configuration '{}', refusing to start", configPath);
+        return 1;
+#endif
     }
 
     // Signal handlers
@@ -75,42 +155,16 @@ int main(int argc, char* argv[]) {
     spdlog::info("Auto-save: every 60 seconds");
     spdlog::info("Type 'help' for commands, 'stop' to shutdown");
 
-    // Console command thread — checks g_running before every server access
+#ifdef _WIN32
     std::thread consoleThread([&server]() {
         std::string line;
         while (g_running && std::getline(std::cin, line)) {
-            if (!g_running) break; // Re-check after blocking getline returns
-            if (line == "stop" || line == "quit" || line == "exit") {
-                g_running = false;
-                break;
-            } else if (line == "help") {
-                std::cout << "Commands:" << std::endl;
-                std::cout << "  status  - Show server status" << std::endl;
-                std::cout << "  players - List connected players" << std::endl;
-                std::cout << "  kick <id> - Kick a player" << std::endl;
-                std::cout << "  say <msg> - Broadcast system message" << std::endl;
-                std::cout << "  save    - Save world state" << std::endl;
-                std::cout << "  stop    - Shutdown server" << std::endl;
-            } else if (line == "status") {
-                server.PrintStatus();
-            } else if (line == "players") {
-                server.PrintPlayers();
-            } else if (line == "save") {
-                server.SaveWorld();
-            } else if (line.substr(0, 4) == "say ") {
-                server.BroadcastSystemMessage(line.substr(4));
-            } else if (line.substr(0, 5) == "kick ") {
-                try {
-                    uint32_t id = std::stoul(line.substr(5));
-                    server.KickPlayer(id, "Kicked by admin");
-                } catch (...) {
-                    std::cout << "Usage: kick <player_id>" << std::endl;
-                }
-            } else if (!line.empty()) {
-                std::cout << "Unknown command. Type 'help' for commands." << std::endl;
-            }
+            if (g_running) HandleCommand(server, line);
         }
     });
+#else
+    ConsoleInput console;
+#endif
 
     // Main server loop
     auto lastTick = std::chrono::steady_clock::now();
@@ -124,6 +178,10 @@ int main(int argc, char* argv[]) {
             float deltaTime = elapsed.count() / 1000.f;
             lastTick = now;
 
+#ifndef _WIN32
+            console.Poll(server);
+            if (!g_running) break;
+#endif
             server.Update(deltaTime);
         }
 
@@ -135,12 +193,14 @@ int main(int argc, char* argv[]) {
     server.SaveWorld();
     server.Stop();
 
+#ifdef _WIN32
     // Console thread blocks on stdin. Detach it so we don't hang.
     // The thread checks g_running, so it will exit on next input or EOF.
     // We've already called Stop() so there's nothing left to access.
     if (consoleThread.joinable()) {
         consoleThread.detach();
     }
+#endif
 
     spdlog::info("Server stopped.");
     spdlog::shutdown();

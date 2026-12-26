@@ -4,6 +4,7 @@
 #include "../game/game_types.h"
 #include "kmp/hook_manager.h"
 #include "kmp/protocol.h"
+#include "kmp/messages.h"
 #include "kmp/constants.h"
 #include "kmp/safe_hook.h"
 #include <spdlog/spdlog.h>
@@ -118,14 +119,9 @@ static void __fastcall Hook_SetPosition(void* character, float x, float y, float
     PacketWriter writer;
     writer.WriteHeader(MessageType::C2S_PositionUpdate);
     writer.WriteU8(1); // one character
-    writer.WriteU32(netId);
-    writer.WriteF32(x);
-    writer.WriteF32(y);
-    writer.WriteF32(z);
-    writer.WriteU32(compQuat);
-    writer.WriteU8(animState);
-    writer.WriteU8(moveSpeedU8);
-    writer.WriteU16(flags);
+    const CharacterPosition update{netId, info->generation, x, y, z,
+                                   compQuat, animState, moveSpeedU8, flags};
+    writer.WriteRaw(&update, sizeof(update));
 
     core.GetClient().SendUnreliable(writer.Data(), writer.Size());
 

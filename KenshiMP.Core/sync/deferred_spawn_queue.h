@@ -36,6 +36,10 @@ public:
     // Clear all queued spawns (called on disconnect)
     static void Clear();
 
+    // Remove queued spawns for a single entity (S1: called when a despawn
+    // arrives for an entity whose spawn is still queued)
+    static void RemoveForEntity(uint32_t entityId);
+
     // Get queue size for debugging
     static size_t Size();
 

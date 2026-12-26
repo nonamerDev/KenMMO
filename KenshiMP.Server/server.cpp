@@ -16,6 +16,63 @@ namespace {
 bool IsLoopbackAddress(const ENetAddress& addr) {
     return addr.host == 0x0100007Fu;
 }
+
+bool IsOfflineCharacter(const ServerEntity& entity) {
+    return entity.type == EntityType::PlayerCharacter && entity.owner == 0;
+}
+
+void WriteEntitySpawn(PacketWriter& writer, const ServerEntity& entity) {
+    writer.WriteHeader(MessageType::S2C_EntitySpawn);
+    writer.WriteU32(entity.id);
+    writer.WriteU32(entity.generation); // Phase 6/S2: generation after id (protocol v2)
+    writer.WriteU8(static_cast<uint8_t>(entity.type));
+    writer.WriteU32(entity.owner);
+    writer.WriteU32(entity.templateId);
+    writer.WriteF32(entity.position.x);
+    writer.WriteF32(entity.position.y);
+    writer.WriteF32(entity.position.z);
+    writer.WriteU32(entity.rotation.Compress());
+    writer.WriteU32(entity.factionId);
+    uint16_t nameLen = static_cast<uint16_t>(
+        std::min<size_t>(entity.templateName.size(), 255));
+    writer.WriteU16(nameLen);
+    if (nameLen > 0) {
+        writer.WriteRaw(entity.templateName.data(), nameLen);
+    }
+
+    writer.WriteU8(1); // hasExtendedState
+    for (int i = 0; i < 7; i++) writer.WriteF32(entity.health[i]);
+    writer.WriteU8(entity.alive ? 1 : 0);
+}
+
+#ifdef _WIN32
+void ConfigurePortForwarding(UPnPMapper& mapper, const ServerConfig& config) {
+    spdlog::info("GameServer: Setting up port forwarding for port {}...", config.port);
+    if (mapper.AddMapping(config.port, config.port, "UDP", "KenshiMP Server")) {
+        std::string extIP = mapper.GetExternalIP();
+        if (!extIP.empty()) {
+            spdlog::info("GameServer: UPnP mapped! Others can join at {}:{}", extIP, config.port);
+        } else {
+            spdlog::info("GameServer: UPnP mapped port {} successfully", config.port);
+        }
+    } else {
+        spdlog::info("GameServer: UPnP unavailable — adding Windows Firewall rule instead...");
+
+        std::string deleteCmd = "netsh advfirewall firewall delete rule name=\"KenshiMP Server\" >nul 2>&1";
+        std::system(deleteCmd.c_str());
+
+        std::string addCmd = "netsh advfirewall firewall add rule name=\"KenshiMP Server\" "
+                             "dir=in action=allow protocol=UDP localport=" + std::to_string(config.port);
+        int result = std::system(addCmd.c_str());
+        if (result == 0) {
+            spdlog::info("GameServer: Firewall rule added — port {} UDP is open", config.port);
+        } else {
+            spdlog::warn("GameServer: Failed to add firewall rule (need admin?). "
+                         "Port {} may need manual forwarding.", config.port);
+        }
+    }
+}
+#endif
 } // namespace
 
 // Forward declaration from combat_resolver.cpp
@@ -39,37 +96,23 @@ bool GameServer::Start(const ServerConfig& config) {
         return false;
     }
 
-    // ── UPnP / Firewall: do this BEFORE listening ──
-    // The server doesn't accept any connections until the port is mapped.
-    spdlog::info("GameServer: Setting up port forwarding for port {}...", config.port);
-    if (m_upnp.AddMapping(config.port, config.port, "UDP", "KenshiMP Server")) {
-        std::string extIP = m_upnp.GetExternalIP();
-        if (!extIP.empty()) {
-            spdlog::info("GameServer: UPnP mapped! Others can join at {}:{}", extIP, config.port);
-        } else {
-            spdlog::info("GameServer: UPnP mapped port {} successfully", config.port);
-        }
-    } else {
-        spdlog::info("GameServer: UPnP unavailable — adding Windows Firewall rule instead...");
-
-        std::string deleteCmd = "netsh advfirewall firewall delete rule name=\"KenshiMP Server\" >nul 2>&1";
-        std::system(deleteCmd.c_str());
-
-        std::string addCmd = "netsh advfirewall firewall add rule name=\"KenshiMP Server\" "
-                             "dir=in action=allow protocol=UDP localport=" + std::to_string(config.port);
-        int result = std::system(addCmd.c_str());
-        if (result == 0) {
-            spdlog::info("GameServer: Firewall rule added — port {} UDP is open", config.port);
-        } else {
-            spdlog::warn("GameServer: Failed to add firewall rule (need admin?). "
-                         "Port {} may need manual forwarding.", config.port);
-        }
-    }
-
-    // ── Now start listening — port is mapped (or we tried our best) ──
-    ENetAddress address;
+    ENetAddress address{};
     address.host = ENET_HOST_ANY;
     address.port = config.port;
+    if (!config.bindAddress.empty() &&
+        (config.bindAddress.find('\0') != std::string::npos ||
+         enet_address_set_host_ip(&address, config.bindAddress.c_str()) != 0)) {
+        spdlog::error("GameServer: Invalid IPv4 bindAddress '{}'", config.bindAddress);
+        enet_deinitialize();
+        return false;
+    }
+
+    // Explicit bindings and Linux deployments leave port forwarding to the operator.
+#ifdef _WIN32
+    if (config.bindAddress.empty()) ConfigurePortForwarding(m_upnp, config);
+#endif
+    // Do not advertise a local test server in the public directory.
+    if ((ENET_NET_TO_HOST_32(address.host) >> 24) == 127) m_config.masterServer.clear();
 
     // Use extra ENet peer slots beyond maxPlayers to handle transitional
     // peer states during rapid connect/disconnect cycles. The logical player
@@ -107,10 +150,12 @@ void GameServer::Stop() {
     }
     m_masterConnected = false;
 
+#ifdef _WIN32
     // Remove UPnP port mapping
     if (m_upnp.IsMapped()) {
         m_upnp.RemoveMapping(m_config.port, "UDP");
     }
+#endif
 
     // Disconnect all players
     for (auto& [id, player] : m_players) {
@@ -261,6 +306,16 @@ void GameServer::HandleDisconnect(ENetPeer* peer) {
         for (auto& [eid, entity] : m_entities) {
             if (entity.owner == player->id) {
                 entity.owner = 0; // Unowned until reconnect
+                entity.authority = AuthorityType::Server;
+                if (IsOfflineCharacter(entity)) {
+                    // Remove the remote proxy, keeping the server record for reconnect.
+                    PacketWriter despawn;
+                    despawn.WriteHeader(MessageType::S2C_EntityDespawn);
+                    despawn.WriteU32(eid);
+                    despawn.WriteU8(0);
+                    BroadcastExcept(player->id, despawn.Data(), despawn.Size(),
+                                    KMP_CHANNEL_RELIABLE_ORDERED, ENET_PACKET_FLAG_RELIABLE);
+                }
                 ownedIds.push_back(eid);
             }
         }
@@ -304,6 +359,12 @@ void GameServer::HandleDisconnect(ENetPeer* peer) {
 
         // Broadcast system message
         BroadcastSystemMessage(leavingName + " left the game");
+
+        // S1 fix: re-evaluate the ready gate after removal. If the departing
+        // player never finished loading, the remaining ready player(s) would
+        // otherwise wait for AllPlayersReady forever and their deferred spawn
+        // queue would never be processed.
+        BroadcastAllPlayersReadyIfComplete(1);
     }
     peer->data = nullptr;
 }
@@ -616,6 +677,9 @@ void GameServer::HandleHandshake(ENetPeer* peer, PacketReader& reader) {
             auto entIt = m_entities.find(eid);
             if (entIt != m_entities.end() && entIt->second.owner == 0) {
                 entIt->second.owner = id;
+                if (entIt->second.type == EntityType::PlayerCharacter) {
+                    entIt->second.authority = AuthorityType::Player;
+                }
                 m_players[id].ownedEntities.push_back(eid);
                 reclaimed++;
             }
@@ -746,6 +810,16 @@ void GameServer::HandleHandshake(ENetPeer* peer, PacketReader& reader) {
         enet_peer_send(peer, KMP_CHANNEL_RELIABLE_ORDERED, pkt);
     }
 
+    // Existing peers removed these characters on disconnect.
+    for (EntityID eid : m_players[id].ownedEntities) {
+        const auto& entity = m_entities.at(eid);
+        if (entity.type != EntityType::PlayerCharacter) continue;
+        PacketWriter spawn;
+        WriteEntitySpawn(spawn, entity);
+        BroadcastExcept(id, spawn.Data(), spawn.Size(),
+                        KMP_CHANNEL_RELIABLE_ORDERED, ENET_PACKET_FLAG_RELIABLE);
+    }
+
     // Send world snapshot to new player
     SendWorldSnapshot(m_players[id]);
 
@@ -790,6 +864,8 @@ void GameServer::HandleServerQuery(ENetPeer* peer, PacketReader& reader) {
 void GameServer::HandlePositionUpdate(ConnectedPlayer& player, PacketReader& reader) {
     uint8_t count;
     if (!reader.ReadU8(count)) return;
+    // Reject malformed batches before applying any of their entries.
+    if (reader.Remaining() != count * sizeof(CharacterPosition)) return;
 
     bool playerPosUpdated = false;
     for (uint8_t i = 0; i < count; i++) {
@@ -997,6 +1073,8 @@ void GameServer::HandleBuildRequest(ConnectedPlayer& player, PacketReader& reade
     placed.compressedQuat = msg.compressedQuat;
     placed.builderId = player.id;
     writer.WriteRaw(&placed, sizeof(placed));
+    // The builder also needs the server-assigned building ID.
+    SendTo(player.id, writer.Data(), writer.Size(), KMP_CHANNEL_RELIABLE_ORDERED, ENET_PACKET_FLAG_RELIABLE);
     BroadcastExcept(player.id, writer.Data(), writer.Size(),
                     KMP_CHANNEL_RELIABLE_ORDERED, ENET_PACKET_FLAG_RELIABLE);
 
@@ -1016,7 +1094,7 @@ void GameServer::BroadcastPositions() {
         // zone mismatch was preventing players from ever seeing each other).
         std::vector<const ServerEntity*> nearby;
         for (auto& [entityId, entity] : m_entities) {
-            if (entity.owner == playerId) continue; // Don't send own entities back
+            if (entity.owner == playerId || IsOfflineCharacter(entity)) continue;
             nearby.push_back(&entity);
         }
 
@@ -1085,7 +1163,7 @@ void GameServer::BroadcastEntityHeartbeat() {
         // Collect entity IDs relevant to this player
         std::vector<EntityID> relevantIds;
         for (const auto& [entityId, entity] : m_entities) {
-            if (entity.state != EntityState::Active) continue;
+            if (entity.state != EntityState::Active || IsOfflineCharacter(entity)) continue;
 
             // Include: entities owned by this player, or in nearby zones
             if (entity.owner == playerId ||
@@ -1170,6 +1248,9 @@ void GameServer::HandleEntitySpawnReq(ConnectedPlayer& player, PacketReader& rea
     entity.id = serverId;
     entity.type = static_cast<EntityType>(type);
     entity.owner = player.id;
+    if (entity.type == EntityType::PlayerCharacter) {
+        entity.authority = AuthorityType::Player;
+    }
     entity.position = Vec3(px, py, pz);
     entity.rotation = Quat::Decompress(compQuat);
     entity.templateId = templateId;
@@ -1196,6 +1277,7 @@ void GameServer::HandleEntitySpawnReq(ConnectedPlayer& player, PacketReader& rea
     PacketWriter writer;
     writer.WriteHeader(MessageType::S2C_EntitySpawn);
     writer.WriteU32(serverId);
+    writer.WriteU32(entity.generation); // Phase 6/S2: generation after id (protocol v2)
     writer.WriteU8(type);
     writer.WriteU32(player.id);
     writer.WriteU32(templateId);
@@ -1289,32 +1371,12 @@ void GameServer::HandleZoneRequest(ConnectedPlayer& player, PacketReader& reader
 
     // Send all entities in the requested zone (and adjacent zones) to this player
     for (auto& [entityId, entity] : m_entities) {
-        if (entity.owner == player.id) continue; // Don't send own entities
+        if (entity.owner == player.id || IsOfflineCharacter(entity)) continue;
         if (!requestedZone.IsAdjacent(entity.zone) && !(entity.zone.x == zoneX && entity.zone.y == zoneY))
             continue;
 
         PacketWriter writer;
-        writer.WriteHeader(MessageType::S2C_EntitySpawn);
-        writer.WriteU32(entity.id);
-        writer.WriteU8(static_cast<uint8_t>(entity.type));
-        writer.WriteU32(entity.owner);
-        writer.WriteU32(entity.templateId);
-        writer.WriteF32(entity.position.x);
-        writer.WriteF32(entity.position.y);
-        writer.WriteF32(entity.position.z);
-        writer.WriteU32(entity.rotation.Compress());
-        writer.WriteU32(entity.factionId);
-        uint16_t nameLen = static_cast<uint16_t>(
-            std::min<size_t>(entity.templateName.size(), 255));
-        writer.WriteU16(nameLen);
-        if (nameLen > 0) {
-            writer.WriteRaw(entity.templateName.data(), nameLen);
-        }
-
-        // Include health state
-        writer.WriteU8(1); // hasExtendedState
-        for (int i = 0; i < 7; i++) writer.WriteF32(entity.health[i]);
-        writer.WriteU8(entity.alive ? 1 : 0);
+        WriteEntitySpawn(writer, entity);
 
         ENetPacket* pkt = enet_packet_create(writer.Data(), writer.Size(), ENET_PACKET_FLAG_RELIABLE);
         if (!pkt) {
@@ -1332,7 +1394,7 @@ void GameServer::SendWorldSnapshot(ConnectedPlayer& player) {
 
     for (auto& [entityId, entity] : m_entities) {
         // Skip entities owned by disconnected players (orphans from stale saves)
-        if (entity.owner != 0 && !GetPlayer(entity.owner)) {
+        if (IsOfflineCharacter(entity) || (entity.owner != 0 && !GetPlayer(entity.owner))) {
             skippedOrphan++;
             continue;
         }
@@ -1347,28 +1409,7 @@ void GameServer::SendWorldSnapshot(ConnectedPlayer& player) {
         }
 
         PacketWriter writer;
-        writer.WriteHeader(MessageType::S2C_EntitySpawn);
-        writer.WriteU32(entity.id);
-        writer.WriteU8(static_cast<uint8_t>(entity.type));
-        writer.WriteU32(entity.owner);
-        writer.WriteU32(entity.templateId);
-        writer.WriteF32(entity.position.x);
-        writer.WriteF32(entity.position.y);
-        writer.WriteF32(entity.position.z);
-        writer.WriteU32(entity.rotation.Compress());
-        writer.WriteU32(entity.factionId);
-        // Append template name so the client can spawn via SpawnManager
-        uint16_t nameLen = static_cast<uint16_t>(
-            std::min<size_t>(entity.templateName.size(), 255));
-        writer.WriteU16(nameLen);
-        if (nameLen > 0) {
-            writer.WriteRaw(entity.templateName.data(), nameLen);
-        }
-
-        // Include health state so joining clients see correct limb damage
-        writer.WriteU8(1); // hasExtendedState
-        for (int i = 0; i < 7; i++) writer.WriteF32(entity.health[i]);
-        writer.WriteU8(entity.alive ? 1 : 0);
+        WriteEntitySpawn(writer, entity);
 
         ENetPacket* pkt = enet_packet_create(writer.Data(), writer.Size(), ENET_PACKET_FLAG_RELIABLE);
         if (!pkt) {
@@ -2294,11 +2335,14 @@ void GameServer::SendMasterRegister() {
     msg.pvpEnabled = m_config.pvpEnabled ? 1 : 0;
     strncpy(msg.serverName, m_config.serverName.c_str(), sizeof(msg.serverName) - 1);
 
+#ifdef _WIN32
     // Try to fill external IP from UPnP discovery
     std::string extIP = m_upnp.GetExternalIP();
     if (!extIP.empty()) {
         strncpy(msg.externalIP, extIP.c_str(), sizeof(msg.externalIP) - 1);
     }
+#endif
+
     // If empty, master server will use the peer's IP
 
     writer.WriteRaw(&msg, sizeof(msg));
@@ -2426,11 +2470,21 @@ void GameServer::HandlePlayerReady(ConnectedPlayer& player) {
     spdlog::info("GameServer: Player {} ({}) is READY ({}/{} players ready)",
                  player.id, player.name, GetReadyPlayerCount(), GetConnectedPlayerCount());
 
-    // Check if ALL connected players are now ready
+    // Check if ALL connected players are now ready.
+    // Keep the original >= 2 requirement here: a lone host must not trigger
+    // spawn activation by itself. Disconnects re-evaluate with minPlayers = 1.
+    BroadcastAllPlayersReadyIfComplete(2);
+}
+
+// Broadcasts S2C_AllPlayersReady when every connected player is ready.
+// Called from HandlePlayerReady (minPlayers = 2) and HandleDisconnect
+// (minPlayers = 1) so remaining ready players are never blocked forever
+// when a loading peer leaves (S1).
+void GameServer::BroadcastAllPlayersReadyIfComplete(int minPlayers) {
     int connected = GetConnectedPlayerCount();
     int ready = GetReadyPlayerCount();
 
-    if (connected > 1 && ready == connected) {
+    if (connected >= minPlayers && ready == connected) {
         // ALL PLAYERS READY - Broadcast to everyone
         spdlog::info("GameServer: ALL {} PLAYERS READY - Broadcasting AllPlayersReady", connected);
 

@@ -25,6 +25,7 @@ struct ClientConfig {
 };
 
 struct ServerConfig {
+    std::string bindAddress; // Empty listens on all interfaces.
     std::string serverName   = "KenshiMP Server";
     uint16_t    port         = KMP_DEFAULT_PORT;
     int         maxPlayers   = KMP_MAX_PLAYERS;

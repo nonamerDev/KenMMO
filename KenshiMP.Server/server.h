@@ -4,7 +4,9 @@
 #include "kmp/protocol.h"
 #include "kmp/messages.h"
 #include "kmp/constants.h"
+#ifdef _WIN32
 #include "upnp.h"
+#endif
 #include <enet/enet.h>
 #include <unordered_map>
 #include <string>
@@ -117,6 +119,7 @@ private:
     void HandleAdminCommand(ConnectedPlayer& player, PacketReader& reader);
     void HandleLobbyReady(ConnectedPlayer& player, PacketReader& reader);
     void HandlePlayerReady(ConnectedPlayer& player);
+    void BroadcastAllPlayersReadyIfComplete(int minPlayers);
 
     // Broadcasting
     void Broadcast(const uint8_t* data, size_t len, int channel, uint32_t flags);
@@ -158,8 +161,10 @@ private:
     float    m_timeSinceHeartbeat = 0.f;
     float    m_uptime = 0.f;
 
+#ifdef _WIN32
     // UPnP auto port mapping (runs synchronously before ENet host is created)
     UPnPMapper m_upnp;
+#endif
 
     // Orphan entity cleanup
     float    m_timeSinceOrphanCleanup = 0.f;

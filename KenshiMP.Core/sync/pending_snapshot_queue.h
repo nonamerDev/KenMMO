@@ -21,6 +21,12 @@ public:
     // Flush all pending snapshots for an entity (called when spawn completes)
     static void FlushForEntity(uint32_t entityId);
 
+    // Remove all pending snapshots for a single entity (S1: called on despawn)
+    static void RemoveForEntity(uint32_t entityId);
+
+    // Drop everything (S1: called on disconnect/reconnect)
+    static void Clear();
+
     // Clean up old pending snapshots (older than maxAge seconds)
     static void CleanupOld(float currentTime, float maxAge = 10.0f);
 
