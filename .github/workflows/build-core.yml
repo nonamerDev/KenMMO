@@ -1,0 +1,63 @@
+name: Build KenshiMP Core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Core DLL x64 Release
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check dependencies
+        shell: pwsh
+        run: |
+          git submodule status
+          cmake --version
+
+          foreach ($dir in 'lib/enet','lib/minhook','lib/spdlog','lib/json') {
+            if (!(Test-Path "$dir/CMakeLists.txt")) {
+              throw "Missing dependency: $dir"
+            }
+          }
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake --preset x64-release
+
+      - name: Build KenshiMP.Core
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target KenshiMP.Core --parallel
+
+      - name: Verify DLL
+        shell: pwsh
+        run: |
+          $dll = "build/bin/Release/KenshiMP.Core.dll"
+
+          if (!(Test-Path $dll)) {
+            throw "KenshiMP.Core.dll was not created"
+          }
+
+          Get-Item $dll
+          Get-FileHash $dll -Algorithm SHA256
+
+      - name: Upload Core DLL
+        uses: actions/upload-artifact@v7
+        with:
+          name: KenshiMP-Core-x64
+          path: build/bin/Release/KenshiMP.Core.dll
+          if-no-files-found: error
+          retention-days: 14
